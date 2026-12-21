@@ -1,0 +1,108 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package
+        run: python -m pip install .
+      - name: Run unit, format, example, and documentation tests
+        run: python -m unittest discover -s tests -v
+
+  distribution:
+    name: Test distributions with and without FTE
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Install development tools
+        run: python -m pip install --group dev
+      - name: Check Python source
+        run: |
+          python -m ruff check .
+          python -m mypy src/bijectioneer
+      - name: Check previously released format vectors
+        shell: bash
+        run: |
+          previous=$(git tag --merged HEAD --sort=-version:refname |
+            awk -v current="$GITHUB_REF_NAME" '/^v[0-9]+[.][0-9]+[.][0-9]+$/ && $0 != current { print; exit }')
+          if [[ -n "$previous" ]]; then
+            echo "Checking format vectors against $previous"
+            git show "$previous:tests/data/format_version_vectors.json" > "$RUNNER_TEMP/released.json"
+            PYTHONPATH=src python tests/generate_format_version_vectors.py --check-released "$RUNNER_TEMP/released.json"
+          else
+            echo "No earlier release tag found."
+          fi
+      - name: Build and check distributions
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Test the installed wheel against the source archive
+        run: |
+          wheel=$(realpath dist/*.whl)
+          mkdir "$RUNNER_TEMP/sdist"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/sdist" --strip-components=1
+          cd "$RUNNER_TEMP"
+          test -s sdist/LICENSE
+          test -s sdist/tests/test_fte_integration.py
+          python -m venv wheel-test
+          . wheel-test/bin/activate
+          python -m pip install --no-deps "$wheel"
+          python -m pip check
+          python -I - <<'PY'
+          import os
+          from importlib.metadata import version
+          import bijectioneer
+
+          installed = version("bijectioneer")
+          if installed != bijectioneer.__version__:
+              raise SystemExit(f"Wheel version {installed} differs from module version {bijectioneer.__version__}")
+          if os.environ["GITHUB_EVENT_NAME"] == "release" and os.environ["GITHUB_REF_NAME"] != f"v{installed}":
+              raise SystemExit(f"Release tag must be v{installed}")
+          PY
+          python -I -m unittest discover -s "$RUNNER_TEMP/sdist/tests" -v
+          python -m pip install "$wheel[fte]"
+          python -m pip check
+          python -I -c 'import fte, ffx'
+          python -I -m unittest discover -s "$RUNNER_TEMP/sdist/tests" -v
+      - name: Upload distributions
+        if: github.event_name == 'release'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error

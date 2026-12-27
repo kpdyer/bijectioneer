@@ -1,6 +1,6 @@
 # Bijectioneer
 
-[![PyPI version](https://img.shields.io/pypi/v/bijectioneer.svg)](https://pypi.org/project/bijectioneer/)
+[![PyPI version](https://badgen.net/pypi/v/bijectioneer)](https://pypi.org/project/bijectioneer/)
 [![Tests](https://github.com/kpdyer/bijectioneer/actions/workflows/test.yml/badge.svg)](https://github.com/kpdyer/bijectioneer/actions/workflows/test.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)

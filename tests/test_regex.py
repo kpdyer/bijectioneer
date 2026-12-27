@@ -65,6 +65,14 @@ class TestRegexOrdering(unittest.TestCase):
                     list(range(len(expected_prefix))),
                 )
 
+    def test_overlapping_classes_share_only_identical_destinations(self) -> None:
+        language = Regex("[a-c]x|[b-d]y", alphabet="abcedxy")
+        expected = ["ax", "bx", "by", "cx", "cy", "dy"]
+        self.assertEqual(language.cardinality, len(expected))
+        for index, value in enumerate(expected):
+            self.assertEqual(language.unrank(index), value)
+            self.assertEqual(language.rank(value), index)
+
     def test_values_with_unaccepted_lengths_are_skipped(self) -> None:
         language = Regex("a|bbb|cccc", alphabet="abc")
         self.assertEqual([language.unrank(i) for i in range(3)], ["a", "bbb", "cccc"])
@@ -367,6 +375,14 @@ class TestRegexComplexityLimits(unittest.TestCase):
         alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
         with self.assertRaisesRegex(RegexComplexityError, "5000000 work units"):
             Regex("(?:[A-Za-z]?){1000}", alphabet=alphabet)
+
+    def test_shared_closures_still_charge_work_per_character(self) -> None:
+        # Three characters, two states and one edge give nine work units.
+        with patch.object(regex_module, "_MAX_DETERMINIZATION_WORK", 9):
+            self.assertEqual(Regex("[abc]", alphabet="abc").cardinality, 3)
+        with patch.object(regex_module, "_MAX_DETERMINIZATION_WORK", 8):
+            with self.assertRaisesRegex(RegexComplexityError, "8 work units"):
+                Regex("[abc]", alphabet="abc")
 
     def test_builtin_regex_presets_compile_within_the_work_budget(self) -> None:
         from bijectioneer.formats import card_number_syntax, email_address

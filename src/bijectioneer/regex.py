@@ -439,20 +439,27 @@ def _determinize(
         subset = subsets[position]
         if accept in subset:
             accepting.add(position)
+        # All symbols examine the same states and edges. Flatten once per
+        # subset, but preserve the documented work charge for every symbol.
+        edges = [edge for state in subset for edge in nfa.transitions[state]]
+        cost = len(subset) + len(edges)
         row: list[int] = []
+        previous: set[int] | None = None
         for character in alphabet:
-            destinations: set[int] = set()
-            for state in subset:
-                state_transitions = nfa.transitions[state]
-                work += 1 + len(state_transitions)
-                if work > _MAX_DETERMINIZATION_WORK:
-                    raise RegexComplexityError(
-                        "DFA determinization exceeds "
-                        f"{_MAX_DETERMINIZATION_WORK} work units"
-                    )
-                for characters, destination in state_transitions:
-                    if character in characters:
-                        destinations.add(destination)
+            work += cost
+            if work > _MAX_DETERMINIZATION_WORK:
+                raise RegexComplexityError(
+                    "DFA determinization exceeds "
+                    f"{_MAX_DETERMINIZATION_WORK} work units"
+                )
+            destinations = {
+                dest for chars, dest in edges if character in chars
+            }
+            # Adjacent symbols in a character class often share a closure.
+            if destinations == previous:
+                row.append(row[-1])
+                continue
+            previous = destinations
             if not destinations:
                 row.append(-1)
                 continue

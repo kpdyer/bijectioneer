@@ -49,6 +49,23 @@ class TestCfgOrdering(unittest.TestCase):
         with self.assertRaises(CfgSyntaxError):
             UnambiguousCfg("word :\nword :")
 
+    def test_shared_suffixes_preserve_text_weights_and_order(self) -> None:
+        language = UnambiguousCfg(
+            '''
+            start : "A" ":" x "-" ">" y "!" "?"
+                  | "B" ":" x "-" ">" y "!" "?"
+                  | "C" ":" x "-"@0 ">" y "!" "?"
+                  | "D" ":" x "-" ">" z "!" "?"
+            x : "x"
+            y : "y"
+            z : "z"
+            '''
+        )
+        expected = ["C:x->y!?", "A:x->y!?", "B:x->y!?", "D:x->z!?"]
+        for index, value in enumerate(expected):
+            self.assertEqual(language.unrank(index), value)
+            self.assertEqual(language.rank(value), index)
+
     def test_three_small_cfg_shapes_round_trip(self) -> None:
         languages = (
             UnambiguousCfg('expr : "x" | "(" expr "+" expr ")"'),

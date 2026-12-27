@@ -104,6 +104,7 @@ _INFINITE = float("inf")
 
 # The empty chain derives only the empty string at weight zero.
 _EMPTY_SUFFIX = 0
+_SuffixKey = tuple[tuple[int, str, int], int]
 
 
 class Grammar:
@@ -206,28 +207,23 @@ class Grammar:
 
         # Identical suffixes share a counting table. Each link stores a
         # nonterminal, the following text and weight, and the next link ID.
-        suffix_ids: dict[tuple[Any, ...], int] = {(): _EMPTY_SUFFIX}
+        suffix_ids: dict[_SuffixKey, int] = {}
         s_nt: list[int] = [-1]
         s_sep_t: list[str] = [""]
         s_sep_w: list[int] = [0]
         s_rest: list[int] = [_EMPTY_SUFFIX]
 
-        def intern_suffix(links: tuple[tuple[int, str, int], ...]) -> int:
-            pending = []
-            while links not in suffix_ids:
-                pending.append(links)
-                links = links[1:]
-            rest = suffix_ids[links]
-            for links in reversed(pending):
-                nt, sep_text, sep_weight = links[0]
-                sid = len(s_nt)
-                suffix_ids[links] = sid
-                s_nt.append(nt)
-                s_sep_t.append(sep_text)
-                s_sep_w.append(sep_weight)
-                s_rest.append(rest)
-                rest = sid
-            return rest
+        def intern_suffix(nt: int, text: str, weight: int, rest: int) -> int:
+            key = ((nt, text, weight), rest)
+            if key in suffix_ids:
+                return suffix_ids[key]
+            sid = len(s_nt)
+            suffix_ids[key] = sid
+            s_nt.append(nt)
+            s_sep_t.append(text)
+            s_sep_w.append(weight)
+            s_rest.append(rest)
+            return sid
 
         # Keep (prefix text, prefix weight, suffix ID) in production order.
         nt_alts: list[list[tuple[str, int, int]]] = []
@@ -236,26 +232,19 @@ class Grammar:
             for alternative in self.rules[name]:
                 texts: list[str] = []
                 weight = 0
-                links: list[tuple[int, str, int]] = []
-                pre_text, pre_weight = "", 0
-                for symbol in alternative:
+                # Build from the right so each tail already has an ID.
+                # This avoids copying every suffix of a long production.
+                rest = _EMPTY_SUFFIX
+                for symbol in reversed(alternative):
                     if _is_terminal(symbol):
                         texts.append(symbol[1])
                         weight += symbol[2]
                         continue
-                    if links:
-                        previous = links[-1]
-                        links[-1] = (previous[0], "".join(texts), weight)
-                    else:
-                        pre_text, pre_weight = "".join(texts), weight
+                    rest = intern_suffix(
+                        nt_id[symbol[1]], "".join(reversed(texts)), weight, rest
+                    )
                     texts, weight = [], 0
-                    links.append((nt_id[symbol[1]], "", 0))
-                if links:
-                    previous = links[-1]
-                    links[-1] = (previous[0], "".join(texts), weight)
-                else:
-                    pre_text, pre_weight = "".join(texts), weight
-                compiled.append((pre_text, pre_weight, intern_suffix(tuple(links))))
+                compiled.append(("".join(reversed(texts)), weight, rest))
             nt_alts.append(compiled)
 
         self._nt_alts = nt_alts
@@ -263,8 +252,6 @@ class Grammar:
         self._s_sep_t = s_sep_t
         self._s_sep_w = s_sep_w
         self._s_rest = s_rest
-        self._suffix_ids = suffix_ids
-        self._suffix_links = {sid: links for links, sid in suffix_ids.items()}
 
         # Group terminal-only alternatives by weight for counting.
         # Enumeration still follows _nt_alts.
@@ -282,7 +269,7 @@ class Grammar:
             self._nt_convs.append(tuple(convs))
 
         self._compute_bounds()
-        self._s_sum: list[tuple[int, ...] | None] = self._sum_rewrites()
+        self._s_sum: list[tuple[int, ...] | None] = self._sum_rewrites(suffix_ids)
         reachable = self._reachable_nonterminals()
         self._check_well_founded(reachable)
         order = self._same_weight_topo_order(reachable)
@@ -473,7 +460,9 @@ class Grammar:
             for distances in follow
         ]
 
-    def _sum_rewrites(self) -> list[tuple[int, ...] | None]:
+    def _sum_rewrites(
+        self, suffix_ids: Mapping[_SuffixKey, int]
+    ) -> list[tuple[int, ...] | None]:
         """Replace convolutions with sums of existing chains where exact.
 
         For a chain ending in a bare nonterminal, convolution distributes
@@ -485,7 +474,6 @@ class Grammar:
         cap = 32
         s_nt, s_sep_t, s_sep_w = self._s_nt, self._s_sep_t, self._s_sep_w
         s_rest = self._s_rest
-        suffix_ids, suffix_links = self._suffix_ids, self._suffix_links
         total = len(s_nt)
         memo: dict[int, tuple[int, ...] | None] = {}
 
@@ -509,7 +497,7 @@ class Grammar:
             terms: list[int] = []
             for pre_text, pre_weight, chain in self._nt_alts[s_nt[rest]]:
                 first = (member, sep_text + pre_text, sep_weight + pre_weight)
-                direct = suffix_ids.get((first,) + suffix_links[chain])
+                direct = suffix_ids.get((first, chain))
                 if direct is not None:
                     parts: tuple[int, ...] = (direct,)
                 else:
@@ -521,7 +509,7 @@ class Grammar:
                     parts = tuple(
                         found
                         for found in (
-                            suffix_ids.get((first,) + suffix_links[term])
+                            suffix_ids.get((first, term))
                             for term in expansion
                         )
                         if found is not None

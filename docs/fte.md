@@ -34,8 +34,8 @@ assert source.startswith("#include ")
 assert cipher.decrypt(source) == message
 ```
 
-Preserve every character and don't run the generated program. It matches
-the grammar, but its length varies. For fixed-width output, see the
+Preserve every character and don't run the generated program. The output
+matches the grammar and varies in length. For fixed-width output, see the
 [fteproxy integration notes](fteproxy.md).
 
 Check `max_plaintext_bytes` before encrypting. Even the full card format
@@ -91,8 +91,8 @@ as `identity`. Change them if the ordering or its meaning changes.
 ## Preserve a format with FF1
 
 FF1 requires two finite formats with fingerprints and at least one million
-input values. Use the same prefix for both formats to keep the output
-within it.
+input values. To keep the ciphertext in the same format as the plaintext,
+use the same prefix for both.
 
 ```python
 import os

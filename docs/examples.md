@@ -130,9 +130,9 @@ how weights limit the search.
 
 ## Divide a parser test across workers
 
-There are 23 balanced strings of up to eight parentheses, including the
-empty string. Each of three workers takes every third rank. Worker 1 gets
-ranks 1, 4, 7, and so on.
+The grammar below generates 23 balanced strings of up to eight parentheses,
+including the empty string. Split them among three workers by giving each
+worker every third rank. Worker 1 gets ranks 1, 4, 7, and so on.
 
 ```python
 from bijectioneer import UnambiguousCfg

@@ -9,14 +9,15 @@ python -m pip install bijectioneer
 python quickstart.py
 ```
 
-All examples use only Bijectioneer and the standard library except
-`fte_formats.py`, which also needs libfte. Install the extra with
-`python -m pip install 'bijectioneer[fte]'`. Without libfte, the script prints
-installation instructions and exits.
+Only `fte_formats.py` needs libfte. Install it with
+`python -m pip install 'bijectioneer[fte]'`. Without libfte, the script
+prints installation instructions and exits. The other examples use only
+Bijectioneer and the standard library.
 
 - [`quickstart.py`](quickstart.py) counts balanced strings and jumps to rank `10**12`.
 - [`regex_language.py`](regex_language.py) converts ticket IDs to readable
-  references and back, then explores finite and infinite regex languages.
+  references and back, then lists a finite regex language and samples
+  an infinite one.
 - [`cfg_languages.py`](cfg_languages.py) ranks arithmetic expressions and C++ programs.
 - [`cpp_language.py`](cpp_language.py) generates complete C++ programs and recovers their ranks.
 - [`catalog.py`](catalog.py) ranks catalog values and limits a format with `FinitePrefix`.
@@ -27,4 +28,5 @@ installation instructions and exits.
   default authenticated mode, then uses FF1 within and across formats.
 
 The test suite runs every script. See the [examples guide](../docs/examples.md)
-for annotated examples and more tasks.
+for annotated examples and other tasks, such as splitting a parser test
+across workers.

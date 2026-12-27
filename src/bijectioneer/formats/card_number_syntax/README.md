@@ -34,7 +34,7 @@ ordering with `get_format("card_number_syntax", version=1)`.
 | JCB | `2131`, `1800` | 15 |
 | JCB | `35` | 16 |
 
-These ranges also appear in Jan Goyvaerts’s
+These ranges also appear in Jan Goyvaerts's
 [guide to card number formats](https://www.regular-expressions.info/creditcard.html).
 Version 1 fixes them as written above.
 

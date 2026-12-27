@@ -7,10 +7,12 @@
 
 Bijectioneer is a Python library that gives you random access to sets of
 strings too large to list. Define a format with a regular expression or an
-unambiguous context-free grammar. You can look up a string's position,
-called its *rank*, or retrieve the string at any rank without generating
-earlier matches. Use ranks to replay a failing parser test by number or
-split a search across workers.
+unambiguous context-free grammar. `rank()` finds a string's position, or
+*rank*. `unrank()` returns the string at that position without generating
+earlier matches.
+
+Use ranks to replay a failing parser test by number or split a search
+across workers.
 [libfte](https://github.com/kpdyer/libfte) can use the same mapping to
 turn encrypted data into text that matches your format.
 
@@ -40,8 +42,8 @@ print(source, end="")
 assert cpp.rank(source) == index
 ```
 
-The program prints the first eight Fibonacci numbers, one per line.
-Here's its `main` function. The
+The program's `main` function prints the first eight Fibonacci numbers,
+one per line. The
 [fixed preamble](https://github.com/kpdyer/bijectioneer/blob/main/src/bijectioneer/formats/cpp/README.md#example-outputs)
 includes the headers and declares the variables.
 
@@ -61,9 +63,10 @@ int main() {
 
 ## Turn ticket IDs into readable references
 
-Your support system assigns numeric ticket IDs, but customers need short
-references they can read over the phone. Each reference has two letters,
-a dash, and four digits. Skip `I` and `O` to avoid confusion with `1` and `0`.
+Your support system assigns numeric ticket IDs. Give customers a short
+reference they can read over the phone, like `AJ-0042`. Each reference has
+two letters, a dash, and four digits. Skip `I` and `O` to avoid confusion
+with `1` and `0`.
 
 The email service uses `unrank()` to turn a ticket ID into a reference.
 When a customer calls, the support app uses `rank()` to recover the ID.
@@ -187,7 +190,7 @@ also shows how to map between finite formats with FF1.
 
 fteproxy needs fixed-width byte records and can't use Bijectioneer directly.
 The [integration notes](https://github.com/kpdyer/bijectioneer/blob/main/docs/fteproxy.md)
-include a tested example and the remaining proxy work.
+show a tested example and explain what still needs to change in fteproxy.
 
 ## Development
 

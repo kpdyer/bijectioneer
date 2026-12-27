@@ -1,9 +1,9 @@
 # Writing a Bijectioneer backend
 
-Implement `rank(value) -> int` and `unrank(index) -> value` to satisfy
-`Bijection`, a runtime-checkable structural protocol. You don't need to
-inherit or register anything. Call both methods positionally so backends
-can choose their own parameter names.
+Your backend needs just two methods, `rank(value) -> int` and
+`unrank(index) -> value`. `Bijection` is a runtime-checkable structural
+protocol, so you don't need to inherit or register anything. Call both
+methods positionally so backends can choose their own parameter names.
 
 Document a deterministic ordering with a unique index for each value.
 Every member must satisfy `unrank(rank(value)) == value` and every valid
@@ -55,10 +55,10 @@ Indices and `rank()` results must be non-negative and have exact type `int`.
 Reject booleans. Raise `TypeError` for wrong types, `ValueError` for negative
 indices, and a `RankError` subclass for nonmembers or exhausted ranks.
 
-The protocol requires only `rank()` and `unrank()`. If you know the finite
-size, expose it as an integer `cardinality` so `FinitePrefix` can reject
-oversized requests at construction. For counts by weight, accept an explicit
-bound as [`UnambiguousCfg.count_up_to()`](cfg.md) does.
+If you know the finite size, expose it as an integer `cardinality`.
+That lets `FinitePrefix` reject oversized requests at construction. For
+counts by weight, accept an explicit bound as
+[`UnambiguousCfg.count_up_to()`](cfg.md) does.
 
 ## Choosing an implementation
 

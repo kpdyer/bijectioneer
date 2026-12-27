@@ -1,8 +1,8 @@
 # Format rank/unrank benchmarks
 
-Each catalog format includes a benchmark alongside its implementation,
-README, and functional tests. It calls `unrank(index)` directly to construct
-a canonical value, then `rank(value)` to recover the non-negative integer.
+Each catalog format has a benchmark alongside its implementation, README,
+and functional tests. The benchmark calls `unrank(index)` to construct a
+canonical value, then `rank(value)` to recover the non-negative index.
 
 ## Run a benchmark
 
@@ -75,7 +75,8 @@ the machine, interpreter, workload, and format settings.
 - `Avg. size` is the mean of `len(value)`. Check whether a slower run also
   processed longer values.
 - `Rank CV` and `Unrank CV` show the coefficient of variation in time per
-  operation across chunks. Repeat noisy runs under quieter conditions.
+  operation across chunks. If the times vary widely, repeat the run when
+  the machine is less busy.
 
 To check correctness alone, run the format's functional tests.
 

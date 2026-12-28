@@ -4,10 +4,11 @@ Bijectioneer works with [libfte](fte.md). fteproxy also needs a fixed
 record width to read a byte stream. The number of ranks alone can't tell
 it how many bytes to read.
 
-- [fteproxy 0.3.2 on PyPI](https://pypi.org/pypi/fteproxy/0.3.2/json) requires
-  `fte>=0.3.0,<0.4`. It cannot share an environment with Bijectioneer's
-  `fte` extra.
-- [fteproxy's 0.4 development code](https://github.com/kpdyer/fteproxy/blob/main/fteproxy/__init__.py)
+- [fteproxy 0.4.0 on PyPI](https://pypi.org/pypi/fteproxy/0.4.0/json) requires
+  `fte<0.5.0,>=0.4.0`, so it can share an environment with Bijectioneer's
+  `fte` extra. Earlier releases (`0.3.2` and older) require `fte>=0.3.0,<0.4`
+  and cannot share an environment with Bijectioneer.
+- [fteproxy's implementation](https://github.com/kpdyer/fteproxy/blob/main/fteproxy/__init__.py)
   uses libfte 0.4. Its socket interface takes a regex and a byte length, then
   constructs `fte.RegexFormat` internally. The
   [record decoder](https://github.com/kpdyer/fteproxy/blob/main/fteproxy/record_layer.py)

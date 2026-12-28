@@ -51,6 +51,7 @@ classifiers = [
 fte = ["fte>=0.4.0,<0.5.0"]
 
 [project.urls]
+Homepage = "https://github.com/kpdyer/bijectioneer"
 Repository = "https://github.com/kpdyer/bijectioneer"
 Documentation = "https://github.com/kpdyer/bijectioneer/tree/main/docs"
 Changelog = "https://github.com/kpdyer/bijectioneer/blob/main/CHANGELOG.md"

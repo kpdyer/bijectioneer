@@ -16,7 +16,7 @@ jobs:
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.user.id == 49699333 &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
       !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -33,15 +33,25 @@ jobs:
 
       # Leave major updates and artifact or publishing actions for manual review.
       - name: Enable squash auto-merge for routine updates
-        if: >-
-          steps.metadata.outputs.dependency-names != '' &&
-          (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor') &&
-          !contains(steps.metadata.outputs.dependency-names, 'pypa/gh-action-pypi-publish') &&
-          !contains(steps.metadata.outputs.dependency-names, 'actions/upload-artifact') &&
-          !contains(steps.metadata.outputs.dependency-names, 'actions/download-artifact')
-        run: gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPDATES: ${{ steps.metadata.outputs.updated-dependencies-json }}
+        run: |
+          # Check every member of a grouped update individually.
+          if jq -e '
+            type == "array" and length > 0 and all(.[];
+              (.updateType == "version-update:semver-patch" or
+               .updateType == "version-update:semver-minor") and
+              (.dependencyName | type == "string" and length > 0) and
+              (.dependencyName | ascii_downcase | IN(
+                "actions/upload-artifact", "actions/download-artifact",
+                "pypa/gh-action-pypi-publish"
+              ) | not)
+            )
+          ' <<< "$UPDATES" > /dev/null; then
+            gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"
+          else
+            echo "This update requires manual review."
+          fi

@@ -8,7 +8,7 @@ report issues against the current main branch.
 ## Reporting a vulnerability
 
 Report suspected vulnerabilities privately through
-[`kpdyer/bijectioneer`](https://github.com/kpdyer/bijectioneer) on GitHub.
+[`kpdyer/bijectioneer`](https://github.com/kpdyer/bijectioneer/security/advisories/new) on GitHub.
 If private reporting is unavailable, use the contact information on the
 owner's GitHub profile. Don't open a public issue.
 

@@ -78,6 +78,81 @@ class TestCfgOrdering(unittest.TestCase):
                     value = language.unrank(index)
                     self.assertEqual(language.rank(value), index)
 
+    def test_parse_reentry_handles_in_progress_cycles(self) -> None:
+        from bijectioneer._grammar import Grammar, IllFoundedGrammar
+
+        converging = (
+            ('s : "x" | ""@1 s', "x", 0),
+            ('s : "a" | ""@1 t\nt : "b" | ""@1 s', "b", 1),
+            ('s : "a" s | "b" | ""@1 s', "ab", 1),
+        )
+        for source, value, expected_rank in converging:
+            with self.subTest(source=source):
+                grammar = Grammar.from_text(source, max_weight=10)
+                chart = grammar._parse(value)
+                self.assertTrue(
+                    all(isinstance(spans, dict) for spans in chart.values())
+                )
+                ranked = grammar.rank(value)
+                self.assertEqual(ranked, expected_rank)
+                self.assertEqual(grammar.unrank(ranked), value)
+
+        diverging = (
+            's : ""@1 s | "x"',
+            'a : ""@1 b | "x"\nb : ""@1 a | "y"',
+            's : "a" | ""@1 t\nt : ""@1 s | "b"',
+        )
+        for source in diverging:
+            with self.subTest(source=source):
+                grammar = Grammar.from_text(source, max_weight=10)
+                with self.assertRaisesRegex(
+                    IllFoundedGrammar, "re-enters a parse without consuming input"
+                ):
+                    grammar.rank("x" if '"x"' in source else "b")
+
+    def test_count_equivalent_suffixes_preserve_distinct_length_bounds(self) -> None:
+        from bijectioneer._grammar import Grammar
+        from bijectioneer.formats.cpp import Cpp
+
+        grammar = Grammar.from_text(
+            '''
+            start : x "="@1 y "short"@1
+                  | x "+="@1 y "much_longer"@1
+            x : "a" | "bb"
+            y : "c" | "ddd"
+            '''
+        )
+        self.assertLess(len(grammar._c_nt), len(grammar._s_nt))
+        groups: dict[int, set[tuple[int, int]]] = {}
+        for sid in range(1, len(grammar._s_nt)):
+            csid = grammar._s_to_csid[sid]
+            groups.setdefault(csid, set()).add(
+                (grammar._s_min_l[sid], grammar._s_max_l[sid])
+            )
+        self.assertTrue(any(len(bounds) > 1 for bounds in groups.values()))
+
+        total = grammar.count_up_to(grammar.max_weight)
+        self.assertEqual(total, 8)
+        for index in range(total):
+            value = grammar.unrank(index)
+            self.assertEqual(grammar.rank(value), index)
+
+        # Verify the C++ grammar deduplicates count suffixes while preserving
+        # differing parse-suffix length bounds and exact round-trips.
+        cpp = Cpp()
+        cpp_grammar = cpp._grammar
+        self.assertLess(len(cpp_grammar._c_nt), len(cpp_grammar._s_nt))
+        cpp_groups: dict[int, set[tuple[int, int]]] = {}
+        for sid in range(1, len(cpp_grammar._s_nt)):
+            csid = cpp_grammar._s_to_csid[sid]
+            cpp_groups.setdefault(csid, set()).add(
+                (cpp_grammar._s_min_l[sid], cpp_grammar._s_max_l[sid])
+            )
+        self.assertTrue(any(len(bounds) > 1 for bounds in cpp_groups.values()))
+        for index in (0, 1, 7, 100, 10_000, 1 << 64):
+            value = cpp.unrank(index)
+            self.assertEqual(cpp.rank(value), index)
+
 
 class TestCfgCounting(unittest.TestCase):
     def test_inclusive_counts_match_rank_boundaries(self) -> None:

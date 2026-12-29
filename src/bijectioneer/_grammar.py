@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
+from enum import Enum
 from hashlib import sha256
 from itertools import accumulate
 from operator import mul as _multiply
@@ -24,7 +25,7 @@ from pathlib import Path
 import re
 from threading import RLock
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 from . import _tables
 from ._api import RankError
@@ -105,6 +106,14 @@ _INFINITE = float("inf")
 # The empty chain derives only the empty string at weight zero.
 _EMPTY_SUFFIX = 0
 _SuffixKey = tuple[tuple[int, str, int], int]
+_CountSuffixKey = tuple[int, int, int]
+
+
+class _ParseState(Enum):
+    IN_PROGRESS = 0
+
+
+_IN_PROGRESS = _ParseState.IN_PROGRESS
 
 
 class Grammar:
@@ -205,24 +214,44 @@ class Grammar:
         self._nt_names = names
         self._start_id = nt_id[self.start]
 
-        # Identical suffixes share a counting table. Each link stores a
-        # nonterminal, the following text and weight, and the next link ID.
+        # Identical parse suffixes share text and length bounds; count-equivalent
+        # suffixes (same nonterminal, weight, and rest count ID) share tables.
         suffix_ids: dict[_SuffixKey, int] = {}
         s_nt: list[int] = [-1]
         s_sep_t: list[str] = [""]
         s_sep_w: list[int] = [0]
         s_rest: list[int] = [_EMPTY_SUFFIX]
+        s_to_csid: list[int] = [_EMPTY_SUFFIX]
+
+        count_suffix_ids: dict[_CountSuffixKey, int] = {}
+        c_nt: list[int] = [-1]
+        c_sep_w: list[int] = [0]
+        c_rest: list[int] = [_EMPTY_SUFFIX]
+
+        def intern_count_suffix(nt: int, weight: int, rest_csid: int) -> int:
+            key = (nt, weight, rest_csid)
+            found = count_suffix_ids.get(key)
+            if found is not None:
+                return found
+            csid = len(c_nt)
+            count_suffix_ids[key] = csid
+            c_nt.append(nt)
+            c_sep_w.append(weight)
+            c_rest.append(rest_csid)
+            return csid
 
         def intern_suffix(nt: int, text: str, weight: int, rest: int) -> int:
             key = ((nt, text, weight), rest)
-            if key in suffix_ids:
-                return suffix_ids[key]
+            found = suffix_ids.get(key)
+            if found is not None:
+                return found
             sid = len(s_nt)
             suffix_ids[key] = sid
             s_nt.append(nt)
             s_sep_t.append(text)
             s_sep_w.append(weight)
             s_rest.append(rest)
+            s_to_csid.append(intern_count_suffix(nt, weight, s_to_csid[rest]))
             return sid
 
         # Keep (prefix text, prefix weight, suffix ID) in production order.
@@ -252,6 +281,10 @@ class Grammar:
         self._s_sep_t = s_sep_t
         self._s_sep_w = s_sep_w
         self._s_rest = s_rest
+        self._s_to_csid = s_to_csid
+        self._c_nt = c_nt
+        self._c_sep_w = c_sep_w
+        self._c_rest = c_rest
 
         # Group terminal-only alternatives by weight for counting.
         # Enumeration still follows _nt_alts.
@@ -264,35 +297,37 @@ class Grammar:
                 if sid == _EMPTY_SUFFIX:
                     fixed[pre_weight] = fixed.get(pre_weight, 0) + 1
                 else:
-                    convs.append((pre_weight, sid))
+                    convs.append((pre_weight, s_to_csid[sid]))
             self._nt_fixed.append(fixed)
             self._nt_convs.append(tuple(convs))
 
         self._compute_bounds()
-        self._s_sum: list[tuple[int, ...] | None] = self._sum_rewrites(suffix_ids)
+        self._s_sum: list[tuple[int, ...] | None] = self._sum_rewrites(
+            count_suffix_ids
+        )
         reachable = self._reachable_nonterminals()
         self._check_well_founded(reachable)
         order = self._same_weight_topo_order(reachable)
         if order is None:
             # Sum rewrites add same-level dependencies. Retry without this
             # optimization before rejecting a grammar for a counting cycle.
-            self._s_sum = [None] * len(self._s_nt)
+            self._s_sum = [None] * len(self._c_nt)
             order = self._same_weight_topo_order(reachable)
             if order is None:
                 raise IllFoundedGrammar("grammar contains a zero-weight counting cycle")
         self._topo = order
 
         # Counting tables, filled bottom-up one weight level at a time.
-        # _n_counts[nid][w] and _s_counts[sid][w] are exact derivation counts;
+        # _n_counts[nid][w] and _s_counts[csid][w] are exact derivation counts;
         # _cum[w] is the number of start-symbol strings of weight <= w.
         self._filled = -1
         self._n_counts: list[list[int]] = [[] for _ in names]
-        self._s_counts: list[list[int]] = [[] for _ in s_nt]
+        self._s_counts: list[list[int]] = [[] for _ in c_nt]
         self._cum: list[int] = []
 
         # Only trusted static grammars opt into the persistent cache.
         self._fingerprint = sha256(
-            repr(("bijectioneer-tables-1", self.start, dict(self.rules))).encode()
+            repr(("bijectioneer-tables-2", self.start, dict(self.rules))).encode()
         ).digest()
         self._cache_path: Path | None = None
         self._cache_pending = False
@@ -323,11 +358,21 @@ class Grammar:
                     n_min[nid] = best
                     changed = True
 
+        if of_weight:
+            c_min: list[Any] = [0] * len(self._c_nt)
+            # Each suffix has a smaller ID than the chains that reference it.
+            for csid in range(1, len(self._c_nt)):
+                c_min[csid] = (
+                    n_min[self._c_nt[csid]]
+                    + self._c_sep_w[csid]
+                    + c_min[self._c_rest[csid]]
+                )
+            return n_min, c_min
+
         s_min: list[Any] = [0] * len(s_nt)
         # Each suffix has a smaller ID than the chains that reference it.
         for sid in range(1, len(s_nt)):
-            step = s_sep_w[sid] if of_weight else len(s_sep[sid])
-            s_min[sid] = n_min[s_nt[sid]] + step + s_min[s_rest[sid]]
+            s_min[sid] = n_min[s_nt[sid]] + len(s_sep[sid]) + s_min[s_rest[sid]]
         return n_min, s_min
 
     def _maxima(self, of_weight: bool) -> tuple[list[Any], list[Any]]:
@@ -384,6 +429,17 @@ class Grammar:
                     best = total
             n_max[nid] = best
 
+        if of_weight:
+            c_max: list[Any] = [0] * len(self._c_nt)
+            for csid in range(1, len(self._c_nt)):
+                member = n_max[self._c_nt[csid]]
+                rest = c_max[self._c_rest[csid]]
+                if member is _UNBOUNDED or rest is _UNBOUNDED:
+                    c_max[csid] = _UNBOUNDED
+                else:
+                    c_max[csid] = member + self._c_sep_w[csid] + rest
+            return n_max, c_max
+
         s_max: list[Any] = [0] * len(self._s_nt)
         for sid in range(1, len(self._s_nt)):
             member = n_max[self._s_nt[sid]]
@@ -391,18 +447,13 @@ class Grammar:
             if member is _UNBOUNDED or rest is _UNBOUNDED:
                 s_max[sid] = _UNBOUNDED
             else:
-                step = (
-                    self._s_sep_w[sid]
-                    if of_weight
-                    else len(self._s_sep_t[sid])
-                )
-                s_max[sid] = member + step + rest
+                s_max[sid] = member + len(self._s_sep_t[sid]) + rest
         return n_max, s_max
 
     def _compute_bounds(self) -> None:
-        self._n_min_w, self._s_min_w = self._measure(of_weight=True)
+        self._n_min_w, self._c_min_w = self._measure(of_weight=True)
         _, self._s_min_l = self._measure(of_weight=False)
-        self._n_max_w, self._s_max_w = self._maxima(of_weight=True)
+        self._n_max_w, self._c_max_w = self._maxima(of_weight=True)
         _, self._s_max_l = self._maxima(of_weight=False)
         self._n_follow = self._follow_lengths()
 
@@ -461,7 +512,7 @@ class Grammar:
         ]
 
     def _sum_rewrites(
-        self, suffix_ids: Mapping[_SuffixKey, int]
+        self, count_suffix_ids: Mapping[_CountSuffixKey, int]
     ) -> list[tuple[int, ...] | None]:
         """Replace convolutions with sums of existing chains where exact.
 
@@ -472,60 +523,60 @@ class Grammar:
         """
 
         cap = 32
-        s_nt, s_sep_t, s_sep_w = self._s_nt, self._s_sep_t, self._s_sep_w
-        s_rest = self._s_rest
-        total = len(s_nt)
+        c_nt, c_sep_w, c_rest = self._c_nt, self._c_sep_w, self._c_rest
+        s_to_csid = self._s_to_csid
+        total = len(c_nt)
         memo: dict[int, tuple[int, ...] | None] = {}
 
-        def resolve(sid: int, active: frozenset[int]) -> tuple[int, ...] | None:
-            if sid in memo:
-                return memo[sid]
-            if sid in active:
+        def resolve(csid: int, active: frozenset[int]) -> tuple[int, ...] | None:
+            if csid in memo:
+                return memo[csid]
+            if csid in active:
                 return None
-            rest = s_rest[sid]
+            rest = c_rest[csid]
             if (
                 rest == _EMPTY_SUFFIX
-                or s_sep_t[rest] != ""
-                or s_sep_w[rest] != 0
-                or s_rest[rest] != _EMPTY_SUFFIX
+                or c_sep_w[rest] != 0
+                or c_rest[rest] != _EMPTY_SUFFIX
             ):
-                memo[sid] = None
+                memo[csid] = None
                 return None
-            member = s_nt[sid]
-            sep_text, sep_weight = s_sep_t[sid], s_sep_w[sid]
-            deeper = active | {sid}
+            member = c_nt[csid]
+            sep_weight = c_sep_w[csid]
+            deeper = active | {csid}
             terms: list[int] = []
-            for pre_text, pre_weight, chain in self._nt_alts[s_nt[rest]]:
-                first = (member, sep_text + pre_text, sep_weight + pre_weight)
-                direct = suffix_ids.get((first, chain))
+            for _pre_text, pre_weight, chain_sid in self._nt_alts[c_nt[rest]]:
+                chain = s_to_csid[chain_sid]
+                combined_weight = sep_weight + pre_weight
+                direct = count_suffix_ids.get((member, combined_weight, chain))
                 if direct is not None:
                     parts: tuple[int, ...] = (direct,)
                 else:
                     # An expanded chain may match even if the whole one doesn't.
                     expansion = resolve(chain, deeper)
                     if expansion is None:
-                        memo[sid] = None
+                        memo[csid] = None
                         return None
                     parts = tuple(
                         found
                         for found in (
-                            suffix_ids.get((first, term))
+                            count_suffix_ids.get((member, combined_weight, term))
                             for term in expansion
                         )
                         if found is not None
                     )
                     if len(parts) != len(expansion):
-                        memo[sid] = None
+                        memo[csid] = None
                         return None
                 terms.extend(parts)
                 if len(terms) > cap:
-                    memo[sid] = None
+                    memo[csid] = None
                     return None
-            memo[sid] = tuple(terms)
-            return memo[sid]
+            memo[csid] = tuple(terms)
+            return memo[csid]
 
         try:
-            return [resolve(sid, frozenset()) for sid in range(total)]
+            return [resolve(csid, frozenset()) for csid in range(total)]
         except RecursionError:
             # Extremely deep helper-rule cascades fall back to convolution.
             return [None] * total
@@ -614,14 +665,14 @@ class Grammar:
         included = set(reachable)
         included.add(count + _EMPTY_SUFFIX)
         for nid in reachable:
-            for _pre_text, _pre_weight, sid in self._nt_alts[nid]:
-                while sid != _EMPTY_SUFFIX:
-                    included.add(count + sid)
-                    if self._n_min_w[self._s_nt[sid]] is _INFINITE:
+            for _pre_weight, csid in self._nt_convs[nid]:
+                while csid != _EMPTY_SUFFIX:
+                    included.add(count + csid)
+                    if self._n_min_w[self._c_nt[csid]] is _INFINITE:
                         break
-                    sid = self._s_rest[sid]
+                    csid = self._c_rest[csid]
 
-        total = count + len(self._s_nt)
+        total = count + len(self._c_nt)
         dependents: list[list[int]] = [[] for _ in range(total)]
         degree = [0] * total
 
@@ -630,31 +681,31 @@ class Grammar:
             degree[node] += 1
 
         for nid in reachable:
-            for _pre_text, pre_weight, sid in self._nt_alts[nid]:
+            for pre_weight, csid in self._nt_convs[nid]:
                 if pre_weight == 0:
-                    add_edge(nid, count + sid)
-        for sid in range(1, len(self._s_nt)):
-            if count + sid not in included:
+                    add_edge(nid, count + csid)
+        for csid in range(1, len(self._c_nt)):
+            if count + csid not in included:
                 continue
-            rewrite = self._s_sum[sid]
+            rewrite = self._s_sum[csid]
             if rewrite is not None:
                 # A rewritten chain reads its term chains at the same level.
                 # Terms outside the counted set disable that rewrite.
                 if all(count + term in included for term in rewrite):
                     for term in rewrite:
-                        add_edge(count + sid, count + term)
+                        add_edge(count + csid, count + term)
                     continue
-                self._s_sum[sid] = None
-            if self._s_sep_w[sid] != 0:
+                self._s_sum[csid] = None
+            if self._c_sep_w[csid] != 0:
                 continue
-            if self._s_min_w[sid] is _INFINITE:
+            if self._c_min_w[csid] is _INFINITE:
                 # This chain computes zero without reading its parts.
                 continue
-            member, rest = self._s_nt[sid], self._s_rest[sid]
-            if self._s_min_w[rest] == 0 and member in included:
-                add_edge(count + sid, member)
+            member, rest = self._c_nt[csid], self._c_rest[csid]
+            if self._c_min_w[rest] == 0 and member in included:
+                add_edge(count + csid, member)
             if self._n_min_w[member] == 0 and count + rest in included:
-                add_edge(count + sid, count + rest)
+                add_edge(count + csid, count + rest)
 
         ready = [node for node in included if not degree[node]]
         order: list[int] = []
@@ -749,41 +800,41 @@ class Grammar:
         count = len(self._nt_names)
         nt_fixed, nt_convs = self._nt_fixed, self._nt_convs
         n_counts, s_counts = self._n_counts, self._s_counts
-        s_nt, s_sep_w, s_rest = self._s_nt, self._s_sep_w, self._s_rest
+        c_nt, c_sep_w, c_rest = self._c_nt, self._c_sep_w, self._c_rest
         n_min_w, n_max_w = self._n_min_w, self._n_max_w
-        s_min_w, s_max_w = self._s_min_w, self._s_max_w
+        c_min_w, c_max_w = self._c_min_w, self._c_max_w
         s_sum = self._s_sum
 
         for level in range(self._filled + 1, weight + 1):
             for node in self._topo:
                 if node < count:
                     total = nt_fixed[node].get(level, 0)
-                    for pre_weight, sid in nt_convs[node]:
+                    for pre_weight, csid in nt_convs[node]:
                         remaining = level - pre_weight
                         if remaining >= 0:
-                            total += s_counts[sid][remaining]
+                            total += s_counts[csid][remaining]
                     n_counts[node].append(total)
                     continue
-                sid = node - count
-                if sid == _EMPTY_SUFFIX:
-                    s_counts[sid].append(1 if level == 0 else 0)
+                csid = node - count
+                if csid == _EMPTY_SUFFIX:
+                    s_counts[csid].append(1 if level == 0 else 0)
                     continue
-                rewrite = s_sum[sid]
+                rewrite = s_sum[csid]
                 if rewrite is not None:
                     total = 0
                     for term in rewrite:
                         total += s_counts[term][level]
-                    s_counts[sid].append(total)
+                    s_counts[csid].append(total)
                     continue
-                budget = level - s_sep_w[sid]
-                member, rest = s_nt[sid], s_rest[sid]
+                budget = level - c_sep_w[csid]
+                member, rest = c_nt[csid], c_rest[csid]
                 total = 0
-                if budget >= 0 and s_min_w[sid] <= level:
+                if budget >= 0 and c_min_w[csid] <= level:
                     low = n_min_w[member]
-                    rest_max = s_max_w[rest]
+                    rest_max = c_max_w[rest]
                     if rest_max is not _UNBOUNDED and budget - rest_max > low:
                         low = budget - rest_max
-                    high = budget - s_min_w[rest]
+                    high = budget - c_min_w[rest]
                     member_max = n_max_w[member]
                     if member_max is not _UNBOUNDED and member_max < high:
                         high = member_max
@@ -800,7 +851,7 @@ class Grammar:
                         rests = s_counts[rest][budget - high : budget - low + 1]
                         rests.reverse()
                         total = sum(map(_multiply, heads, rests))
-                s_counts[sid].append(total)
+                s_counts[csid].append(total)
             self._cum.append(
                 (self._cum[-1] if self._cum else 0)
                 + self._n_counts[self._start_id][level]
@@ -867,9 +918,9 @@ class Grammar:
         segments: list[str] = []
         n_counts, s_counts = self._n_counts, self._s_counts
         s_nt, s_sep_t, s_sep_w = self._s_nt, self._s_sep_t, self._s_sep_w
-        s_rest = self._s_rest
+        s_rest, s_to_csid = self._s_rest, self._s_to_csid
         n_min_w, n_max_w = self._n_min_w, self._n_max_w
-        s_min_w, s_max_w = self._s_min_w, self._s_max_w
+        c_min_w, c_max_w = self._c_min_w, self._c_max_w
 
         # Push text and (nonterminal, weight, index) in reverse to emit left to right.
         stack: list[str | tuple[int, int, int]] = [(self._start_id, weight, index)]
@@ -881,7 +932,9 @@ class Grammar:
             nid, weight, index = part
             for pre_text, pre_weight, sid in self._nt_alts[nid]:
                 remaining = weight - pre_weight
-                available = s_counts[sid][remaining] if remaining >= 0 else 0
+                available = (
+                    s_counts[s_to_csid[sid]][remaining] if remaining >= 0 else 0
+                )
                 if index < available:
                     break
                 index -= available
@@ -892,20 +945,21 @@ class Grammar:
             budget = remaining
             while sid != _EMPTY_SUFFIX:
                 member, rest = s_nt[sid], s_rest[sid]
+                rest_csid = s_to_csid[rest]
                 available_budget = budget - s_sep_w[sid]
                 low = n_min_w[member]
-                rest_max = s_max_w[rest]
+                rest_max = c_max_w[rest_csid]
                 if (
                     rest_max is not _UNBOUNDED
                     and available_budget - rest_max > low
                 ):
                     low = available_budget - rest_max
-                high = available_budget - s_min_w[rest]
+                high = available_budget - c_min_w[rest_csid]
                 member_max = n_max_w[member]
                 if member_max is not _UNBOUNDED and member_max < high:
                     high = member_max
                 member_counts = n_counts[member]
-                rest_counts = s_counts[rest]
+                rest_counts = s_counts[rest_csid]
                 for head_weight in range(low, high + 1):
                     head_count = member_counts[head_weight]
                     if not head_count:
@@ -989,7 +1043,7 @@ class Grammar:
             usable_cache[nid] = allowed
             return allowed
 
-        memo: dict[int, dict[int, tuple[int, int]]] = {}
+        memo: dict[int, dict[int, tuple[int, int]] | _ParseState] = {}
 
         # Re-entering a state means the parse consumed no input. Reuse the
         # previous pass for such cycles until the chart stabilizes.
@@ -997,7 +1051,7 @@ class Grammar:
         root = self._start_id * 2 * stride
         seeds: dict[int, dict[int, tuple[int, int]]] = {}
         for _round in range(size + 3):
-            memo = {}
+            memo = {root: _IN_PROGRESS}
             # Frame layouts (kind 0 = nonterminal, kind 1 = suffix):
             # [0, task, allowed, result, alts, idx, pos, pending_weight, pending_alt]
             # [1, task, sid, pos, result, heads, mids, idx, pending_weight, pending_mid]
@@ -1012,7 +1066,6 @@ class Grammar:
                 0,
                 -1,
             ]]
-            active = {root}
             reentered = False
             passed: dict[int, tuple[int, int]] = {}
             while stack:
@@ -1055,17 +1108,16 @@ class Grammar:
                         key = (sid * 2 + 1) * stride + after
                         spans = memo.get(key)
                         if spans is None:
-                            if key in active:
-                                reentered = True
-                                spans = seeds.get(key, {})
-                            else:
-                                frame[5] = idx
-                                frame[7] = pre_weight
-                                frame[8] = alt
-                                active.add(key)
-                                stack.append([1, key, sid, after, {}, None, (), 0, 0, -1])
-                                yielded = True
-                                break
+                            frame[5] = idx
+                            frame[7] = pre_weight
+                            frame[8] = alt
+                            memo[key] = _IN_PROGRESS
+                            stack.append([1, key, sid, after, {}, None, (), 0, 0, -1])
+                            yielded = True
+                            break
+                        if spans is _IN_PROGRESS:
+                            reentered = True
+                            spans = seeds.get(key, {})
                         if allowed is None:
                             for end, (weight, _mid) in spans.items():
                                 if end not in result:
@@ -1077,7 +1129,6 @@ class Grammar:
                     if not yielded:
                         task: int = frame[1]  # type: ignore[assignment]
                         memo[task] = result
-                        active.discard(task)
                         stack.pop()
                         passed = result
                 else:
@@ -1090,25 +1141,24 @@ class Grammar:
                         head_key = member * 2 * stride + pos
                         found = memo.get(head_key)
                         if found is None:
-                            if head_key in active:
-                                reentered = True
-                                found = seeds.get(head_key, {})
-                            else:
-                                frame[5] = {}
-                                frame[9] = -2
-                                active.add(head_key)
-                                stack.append([
-                                    0,
-                                    head_key,
-                                    usable_for(member),
-                                    {},
-                                    nt_alts[member],
-                                    0,
-                                    pos,
-                                    0,
-                                    -1,
-                                ])
-                                continue
+                            frame[5] = {}
+                            frame[9] = -2
+                            memo[head_key] = _IN_PROGRESS
+                            stack.append([
+                                0,
+                                head_key,
+                                usable_for(member),
+                                {},
+                                nt_alts[member],
+                                0,
+                                pos,
+                                0,
+                                -1,
+                            ])
+                            continue
+                        if found is _IN_PROGRESS:
+                            reentered = True
+                            found = seeds.get(head_key, {})
                         heads = found
                         frame[5] = heads
                         frame[6] = sorted(heads) if len(heads) > 1 else tuple(heads)
@@ -1149,17 +1199,16 @@ class Grammar:
                         key = (rest * 2 + 1) * stride + after
                         spans = memo.get(key)
                         if spans is None:
-                            if key in active:
-                                reentered = True
-                                spans = seeds.get(key, {})
-                            else:
-                                frame[7] = idx
-                                frame[8] = head_weight + sep_weight
-                                frame[9] = mid
-                                active.add(key)
-                                stack.append([1, key, rest, after, {}, None, (), 0, 0, -1])
-                                yielded = True
-                                break
+                            frame[7] = idx
+                            frame[8] = head_weight + sep_weight
+                            frame[9] = mid
+                            memo[key] = _IN_PROGRESS
+                            stack.append([1, key, rest, after, {}, None, (), 0, 0, -1])
+                            yielded = True
+                            break
+                        if spans is _IN_PROGRESS:
+                            reentered = True
+                            spans = seeds.get(key, {})
                         combined = head_weight + sep_weight
                         for end, (weight, _mid) in spans.items():
                             if end not in result:
@@ -1167,12 +1216,12 @@ class Grammar:
                     if not yielded:
                         task = frame[1]  # type: ignore[assignment]
                         memo[task] = result
-                        active.discard(task)
                         stack.pop()
                         passed = result
-            if not reentered or memo == seeds:
-                return memo
-            seeds = memo
+            resolved = cast(dict[int, dict[int, tuple[int, int]]], memo)
+            if not reentered or resolved == seeds:
+                return resolved
+            seeds = resolved
         raise IllFoundedGrammar(
             "grammar re-enters a parse without consuming input"
         )
@@ -1192,9 +1241,9 @@ class Grammar:
         stride = len(value) + 2
         nt_alts = self._nt_alts
         s_nt, s_sep_t, s_sep_w = self._s_nt, self._s_sep_t, self._s_sep_w
-        s_rest = self._s_rest
+        s_rest, s_to_csid = self._s_rest, self._s_to_csid
         n_counts, s_counts = self._n_counts, self._s_counts
-        n_min_w, s_max_w = self._n_min_w, self._s_max_w
+        n_min_w, c_max_w = self._n_min_w, self._c_max_w
 
         total = 0
         stack: list[tuple[int, int, int, int, int]] = [
@@ -1209,7 +1258,7 @@ class Grammar:
                 for pre_text, pre_weight, sid in alts[:alt]:
                     remaining = weight - pre_weight
                     if remaining >= 0:
-                        earlier += s_counts[sid][remaining]
+                        earlier += s_counts[s_to_csid[sid]][remaining]
                 total += factor * earlier
                 pre_text, pre_weight, sid = alts[alt]
                 if sid != _EMPTY_SUFFIX:
@@ -1217,14 +1266,15 @@ class Grammar:
             else:
                 weight, mid = parses[(ident * 2 + 1) * stride + pos][end]
                 member, rest = s_nt[ident], s_rest[ident]
+                rest_csid = s_to_csid[rest]
                 head_weight = parses[member * 2 * stride + pos][mid][0]
                 available_budget = weight - s_sep_w[ident]
                 low = n_min_w[member]
-                rest_max = s_max_w[rest]
+                rest_max = c_max_w[rest_csid]
                 if rest_max is not _UNBOUNDED and available_budget - rest_max > low:
                     low = available_budget - rest_max
                 member_counts = n_counts[member]
-                rest_counts = s_counts[rest]
+                rest_counts = s_counts[rest_csid]
                 base = 0
                 for earlier_weight in range(low, head_weight):
                     head_count = member_counts[earlier_weight]

@@ -40,6 +40,7 @@ _MAX_NFA_STATES = 8_192
 _MAX_DFA_STATES = 4_096
 _MAX_DFA_TRANSITION_CELLS = 262_144
 _MAX_DETERMINIZATION_WORK = 5_000_000
+_MAX_CLOSURE_CACHE_ENTRIES = 4_096
 # Cache at least this many rows. Smaller automata can keep more rows
 # within the word budget. Longer operations use temporary tables.
 _MIN_CACHED_LENGTH = 1_024
@@ -427,6 +428,7 @@ def _determinize(
     subsets = [initial]
     rows: list[tuple[int, ...]] = []
     accepting: set[int] = set()
+    closure_cache: dict[frozenset[int], int] = {}
     work = 0
 
     position = 0
@@ -459,7 +461,6 @@ def _determinize(
                     targets.add(dest)
         row: list[int] = []
         previous: set[int] | None = None
-        closure_cache: dict[frozenset[int], int] = {}
         for character in alphabet:
             destinations = by_char.get(character)
             if not destinations:
@@ -491,7 +492,8 @@ def _determinize(
                 destination_id = len(subsets)
                 ids[destination_subset] = destination_id
                 subsets.append(destination_subset)
-            closure_cache[destination_key] = destination_id
+            if len(closure_cache) < _MAX_CLOSURE_CACHE_ENTRIES:
+                closure_cache[destination_key] = destination_id
             row.append(destination_id)
         rows.append(tuple(row))
         position += 1
@@ -499,18 +501,36 @@ def _determinize(
     return tuple(rows), frozenset(accepting)
 
 
+def _group_transitions(
+    transitions: tuple[tuple[int, ...], ...],
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    """Collapse parallel transitions into (destination, multiplicity) pairs."""
+
+    grouped: list[tuple[tuple[int, int], ...]] = []
+    for row in transitions:
+        counts: dict[int, int] = {}
+        for destination in row:
+            if destination >= 0:
+                counts[destination] = counts.get(destination, 0) + 1
+        grouped.append(tuple(counts.items()))
+    return tuple(grouped)
+
+
 def _language_bounds(
-    transitions: tuple[tuple[int, ...], ...], accepting: frozenset[int]
+    transitions: tuple[tuple[int, ...], ...],
+    accepting: frozenset[int],
+    grouped: tuple[tuple[tuple[int, int], ...], ...] | None = None,
 ) -> tuple[int | None, int | None]:
     """Return (maximum length, cardinality), or (None, None) if infinite."""
 
-    # Retain one edge per character. Different characters can lead to the
-    # same state, but each contributes a distinct set of accepted strings.
-    reverse: list[list[int]] = [[] for _ in transitions]
-    for source, row in enumerate(transitions):
-        for destination in row:
-            if destination >= 0:
-                reverse[destination].append(source)
+    if grouped is None:
+        grouped = _group_transitions(transitions)
+    # Retain multiplicity per destination. Parallel characters share a target
+    # state, yet each contributes a distinct set of accepted strings.
+    reverse: list[list[tuple[int, int]]] = [[] for _ in transitions]
+    for source, edges in enumerate(grouped):
+        for destination, multiplicity in edges:
+            reverse[destination].append((source, multiplicity))
 
     # Only edges that can reach an accepting state affect the bounds.
     relevant = set(accepting)
@@ -518,7 +538,7 @@ def _language_bounds(
     pending = list(accepting)
     while pending:
         state = pending.pop()
-        for predecessor in reverse[state]:
+        for predecessor, _multiplicity in reverse[state]:
             remaining[predecessor] += 1
             if predecessor not in relevant:
                 relevant.add(predecessor)
@@ -536,9 +556,12 @@ def _language_bounds(
     while queue:
         state = queue.popleft()
         processed += 1
-        for predecessor in reverse[state]:
-            counts[predecessor] += counts[state]
-            lengths[predecessor] = max(lengths[predecessor], lengths[state] + 1)
+        state_count = counts[state]
+        next_length = lengths[state] + 1
+        for predecessor, multiplicity in reverse[state]:
+            counts[predecessor] += multiplicity * state_count
+            if next_length > lengths[predecessor]:
+                lengths[predecessor] = next_length
             remaining[predecessor] -= 1
             if remaining[predecessor] == 0:
                 queue.append(predecessor)
@@ -593,6 +616,7 @@ class Regex:
         "_byte_table",
         "_maximum_length",
         "_pattern",
+        "_grouped",
         "_sparse",
         "_transitions",
     )
@@ -620,9 +644,13 @@ class Regex:
         self._alphabet_indices = {
             character: index for index, character in enumerate(chars)
         }
+        grouped = _group_transitions(transitions)
+        self._grouped = grouped
         self._transitions = transitions
         self._accepting = accepting
-        self._maximum_length, self._cardinality = _language_bounds(transitions, accepting)
+        self._maximum_length, self._cardinality = _language_bounds(
+            transitions, accepting, grouped
+        )
         # Each row stores one integer per state.
         self._cache_length_limit = max(
             _MIN_CACHED_LENGTH,
@@ -686,13 +714,17 @@ class Regex:
         if length < len(cached_rows) and min_count <= cached_totals[-1]:
             return snapshot
 
+        grouped = self._grouped
         rows = list(cached_rows)
         totals = list(cached_totals)
         while len(rows) <= length or totals[-1] < min_count:
             previous = rows[-1]
             row = tuple(
-                sum(previous[destination] for _, destination in edges)
-                for edges in self._sparse
+                sum(
+                    previous[destination] * multiplicity
+                    for destination, multiplicity in edges
+                )
+                for edges in grouped
             )
             rows.append(row)
             totals.append(totals[-1] + row[0])

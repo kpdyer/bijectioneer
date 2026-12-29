@@ -176,6 +176,27 @@ class TestGrammarTableCache(CacheEnvironment):
         self.assertEqual(grammar.unrank(0), "x")
         self.assertEqual(self.cache_files(), [])
 
+    def test_cache_fingerprint_uses_table_layout_version_2(self) -> None:
+        grammar = Grammar.from_text(NESTED)
+        v1 = sha256(
+            repr(("bijectioneer-tables-1", grammar.start, dict(grammar.rules))).encode()
+        ).digest()
+        v2 = sha256(
+            repr(("bijectioneer-tables-2", grammar.start, dict(grammar.rules))).encode()
+        ).digest()
+        self.assertEqual(grammar._fingerprint, v2)
+        self.assertNotEqual(grammar._fingerprint, v1)
+
+        # A stale v1 cache file at the target path is rejected and recomputed.
+        grammar._attach_cache("nested", 100)
+        assert grammar._cache_path is not None
+        stale = _tables.serialize_tables(v1, [[0] * 101], 101)
+        grammar._cache_path.parent.mkdir(parents=True, exist_ok=True)
+        grammar._cache_path.write_bytes(stale)
+        grammar._fill_to(100)
+        self.assertGreater(grammar.count_strings(1), 0)
+        self.assertNotEqual(grammar._cache_path.read_bytes(), stale)
+
 
 class TestFormatTableCache(CacheEnvironment):
     def setUp(self) -> None:

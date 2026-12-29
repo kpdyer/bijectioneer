@@ -393,6 +393,81 @@ class TestRegexComplexityLimits(unittest.TestCase):
                 value = preset.unrank(0)
                 self.assertEqual(preset.rank(value), 0)
 
+    def test_cross_row_closure_cache_is_deterministic_and_bounded(self) -> None:
+        pattern = "[ab]*a[ab]{6}"
+        closure = regex_module._epsilon_closure
+        call_counts: dict[int, int] = {}
+        compiled: dict[int, Regex] = {}
+        for cap in (0, 2, regex_module._MAX_CLOSURE_CACHE_ENTRIES):
+            calls = 0
+
+            def counting_closure(*args: object, **kwargs: object) -> frozenset[int]:
+                nonlocal calls
+                calls += 1
+                return closure(*args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                patch.object(regex_module, "_MAX_CLOSURE_CACHE_ENTRIES", cap),
+                patch.object(regex_module, "_epsilon_closure", side_effect=counting_closure),
+            ):
+                compiled[cap] = Regex(pattern, alphabet="ab")
+            call_counts[cap] = calls
+
+        baseline = compiled[0]
+        cached = compiled[regex_module._MAX_CLOSURE_CACHE_ENTRIES]
+        for cap in (2, regex_module._MAX_CLOSURE_CACHE_ENTRIES):
+            self.assertEqual(compiled[cap]._transitions, baseline._transitions)
+            self.assertEqual(compiled[cap]._accepting, baseline._accepting)
+            self.assertEqual(
+                [compiled[cap].unrank(i) for i in range(40)],
+                [baseline.unrank(i) for i in range(40)],
+            )
+        self.assertLess(call_counts[regex_module._MAX_CLOSURE_CACHE_ENTRIES], call_counts[0])
+        self.assertLess(call_counts[2], call_counts[0])
+        self.assertEqual(cached.rank(cached.unrank(1234)), 1234)
+
+        with patch.object(regex_module, "_MAX_DFA_TRANSITION_CELLS", 8):
+            with self.assertRaisesRegex(RegexComplexityError, "8 transition cells"):
+                Regex(pattern, alphabet="ab")
+
+    def test_grouped_bounds_and_tables_match_sparse_edges(self) -> None:
+        wide = "".join(chr(0x0400 + i) for i in range(1024))
+        cases = (
+            (r"[a-z][a-z0-9]{2,15}", None, 16),
+            (".*", None, 16),
+            (".*", wide, 8),
+            (f"[{wide[0]}-{wide[25]}]*.{{0,3}}", wide, 8),
+            (r"[^\s\S]", None, 4),
+        )
+        for pattern, alphabet, length in cases:
+            with self.subTest(pattern=pattern, wide=alphabet is not None):
+                rx = Regex(pattern) if alphabet is None else Regex(pattern, alphabet=alphabet)
+                for row, grouped_row in zip(rx._transitions, rx._grouped, strict=True):
+                    expected: dict[int, int] = {}
+                    for destination in row:
+                        if destination >= 0:
+                            expected[destination] = expected.get(destination, 0) + 1
+                    self.assertEqual(dict(grouped_row), expected)
+                    self.assertEqual(len(grouped_row), len(expected))
+                # Verify _table matches summing over ungrouped _sparse edges.
+                rows, totals = rx._table(length)
+                expected_rows = [rows[0]]
+                expected_totals = [rows[0][0]]
+                for _ in range(length):
+                    previous = expected_rows[-1]
+                    next_row = tuple(
+                        sum(previous[destination] for _, destination in edges)
+                        for edges in rx._sparse
+                    )
+                    expected_rows.append(next_row)
+                    expected_totals.append(expected_totals[-1] + next_row[0])
+                self.assertEqual(rows, tuple(expected_rows))
+                self.assertEqual(totals, tuple(expected_totals))
+                self.assertEqual(
+                    regex_module._language_bounds(rx._transitions, rx._accepting),
+                    (rx._maximum_length, rx._cardinality),
+                )
+
 
 class TestRegexRoundTrips(unittest.TestCase):
     def test_against_brute_force_fullmatch(self) -> None:

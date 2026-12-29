@@ -439,31 +439,44 @@ def _determinize(
         subset = subsets[position]
         if accept in subset:
             accepting.add(position)
-        # All symbols examine the same states and edges. Flatten once per
-        # subset, but preserve the documented work charge for every symbol.
+        # All symbols examine the same states and edges. Scatter once per
+        # subset, while preserving the documented work charge for every symbol.
         edges = [edge for state in subset for edge in nfa.transitions[state]]
         cost = len(subset) + len(edges)
+        work += cost * len(alphabet)
+        if work > _MAX_DETERMINIZATION_WORK:
+            raise RegexComplexityError(
+                "DFA determinization exceeds "
+                f"{_MAX_DETERMINIZATION_WORK} work units"
+            )
+        by_char: dict[str, set[int]] = {}
+        for chars, dest in edges:
+            for character in chars:
+                targets = by_char.get(character)
+                if targets is None:
+                    by_char[character] = {dest}
+                else:
+                    targets.add(dest)
         row: list[int] = []
         previous: set[int] | None = None
+        closure_cache: dict[frozenset[int], int] = {}
         for character in alphabet:
-            work += cost
-            if work > _MAX_DETERMINIZATION_WORK:
-                raise RegexComplexityError(
-                    "DFA determinization exceeds "
-                    f"{_MAX_DETERMINIZATION_WORK} work units"
-                )
-            destinations = {
-                dest for chars, dest in edges if character in chars
-            }
+            destinations = by_char.get(character)
+            if not destinations:
+                previous = None
+                row.append(-1)
+                continue
             # Adjacent symbols in a character class often share a closure.
             if destinations == previous:
                 row.append(row[-1])
                 continue
             previous = destinations
-            if not destinations:
-                row.append(-1)
+            destination_key = frozenset(destinations)
+            destination_id = closure_cache.get(destination_key)
+            if destination_id is not None:
+                row.append(destination_id)
                 continue
-            destination_subset = _epsilon_closure(nfa, destinations)
+            destination_subset = _epsilon_closure(nfa, destination_key)
             destination_id = ids.get(destination_subset)
             if destination_id is None:
                 if len(subsets) >= _MAX_DFA_STATES:
@@ -478,6 +491,7 @@ def _determinize(
                 destination_id = len(subsets)
                 ids[destination_subset] = destination_id
                 subsets.append(destination_subset)
+            closure_cache[destination_key] = destination_id
             row.append(destination_id)
         rows.append(tuple(row))
         position += 1

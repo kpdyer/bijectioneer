@@ -991,66 +991,6 @@ class Grammar:
 
         memo: dict[int, dict[int, tuple[int, int]]] = {}
 
-        def nonterminal_task(nid: int, pos: int):
-            result: dict[int, tuple[int, int]] = {}
-            allowed = usable_for(nid)
-            for alt, (pre_text, pre_weight, sid) in enumerate(nt_alts[nid]):
-                after = pos + len(pre_text)
-                if after + (0 if sid == _EMPTY_SUFFIX else s_min_l[sid]) > size:
-                    continue
-                if pre_text and not startswith(pre_text, pos):
-                    continue
-                if sid == _EMPTY_SUFFIX:
-                    if after not in result and (
-                        allowed is None or after in allowed
-                    ):
-                        result[after] = (pre_weight, alt)
-                    continue
-                key = (sid * 2 + 1) * stride + after
-                spans = memo.get(key)
-                if spans is None:
-                    spans = yield key
-                if allowed is None:
-                    for end, (weight, _mid) in spans.items():
-                        if end not in result:
-                            result[end] = (pre_weight + weight, alt)
-                else:
-                    for end, (weight, _mid) in spans.items():
-                        if end in allowed and end not in result:
-                            result[end] = (pre_weight + weight, alt)
-            return result
-
-        def suffix_task(sid: int, pos: int):
-            member, rest = s_nt[sid], s_rest[sid]
-            sep_text, sep_weight = s_sep_t[sid], s_sep_w[sid]
-            sep_size = len(sep_text)
-            rest_min = 0 if rest == _EMPTY_SUFFIX else s_min_l[rest]
-            key = member * 2 * stride + pos
-            heads = memo.get(key)
-            if heads is None:
-                heads = yield key
-            result: dict[int, tuple[int, int]] = {}
-            mids = sorted(heads) if len(heads) > 1 else heads
-            for mid in mids:
-                head_weight = heads[mid][0]
-                after = mid + sep_size
-                if after + rest_min > size:
-                    continue
-                if sep_text and not startswith(sep_text, mid):
-                    continue
-                if rest == _EMPTY_SUFFIX:
-                    if after not in result:
-                        result[after] = (head_weight + sep_weight, mid)
-                    continue
-                key = (rest * 2 + 1) * stride + after
-                spans = memo.get(key)
-                if spans is None:
-                    spans = yield key
-                for end, (weight, _mid) in spans.items():
-                    if end not in result:
-                        result[end] = (head_weight + sep_weight + weight, mid)
-            return result
-
         # Re-entering a state means the parse consumed no input. Reuse the
         # previous pass for such cycles until the chart stabilizes.
         # Well-founded parses finish in one pass.
@@ -1058,33 +998,178 @@ class Grammar:
         seeds: dict[int, dict[int, tuple[int, int]]] = {}
         for _round in range(size + 3):
             memo = {}
-            stack = [(root, nonterminal_task(self._start_id, 0))]
+            # Frame layouts (kind 0 = nonterminal, kind 1 = suffix):
+            # [0, task, allowed, result, alts, idx, pos, pending_weight, pending_alt]
+            # [1, task, sid, pos, result, heads, mids, idx, pending_weight, pending_mid]
+            stack: list[list[object]] = [[
+                0,
+                root,
+                usable_for(self._start_id),
+                {},
+                nt_alts[self._start_id],
+                0,
+                0,
+                0,
+                -1,
+            ]]
             active = {root}
             reentered = False
-            passed: dict[int, tuple[int, int]] | None = None
+            passed: dict[int, tuple[int, int]] = {}
             while stack:
-                task, generator = stack[-1]
-                try:
-                    requested = generator.send(passed)
-                except StopIteration as finished:
-                    memo[task] = finished.value
-                    active.discard(task)
-                    stack.pop()
-                    passed = finished.value
-                    continue
-                # Tasks yield only new states or active ancestors.
-                if requested in active:
-                    reentered = True
-                    passed = seeds.get(requested, {})
-                    continue
-                selector, pos = divmod(requested, stride)
-                if selector & 1:
-                    child = suffix_task(selector >> 1, pos)
+                frame = stack[-1]
+                if frame[0] == 0:
+                    allowed: frozenset[int] | None = frame[2]  # type: ignore[assignment]
+                    result: dict[int, tuple[int, int]] = frame[3]  # type: ignore[assignment]
+                    alts: tuple[tuple[str, int, int], ...] = frame[4]  # type: ignore[assignment]
+                    idx: int = frame[5]  # type: ignore[assignment]
+                    pos: int = frame[6]  # type: ignore[assignment]
+                    pending_alt: int = frame[8]  # type: ignore[assignment]
+                    if pending_alt >= 0:
+                        pending_weight: int = frame[7]  # type: ignore[assignment]
+                        if allowed is None:
+                            for end, (weight, _mid) in passed.items():
+                                if end not in result:
+                                    result[end] = (pending_weight + weight, pending_alt)
+                        else:
+                            for end, (weight, _mid) in passed.items():
+                                if end in allowed and end not in result:
+                                    result[end] = (pending_weight + weight, pending_alt)
+                        frame[8] = -1
+                    alt_count = len(alts)
+                    yielded = False
+                    while idx < alt_count:
+                        pre_text, pre_weight, sid = alts[idx]
+                        alt = idx
+                        idx += 1
+                        after = pos + len(pre_text)
+                        if after + (0 if sid == _EMPTY_SUFFIX else s_min_l[sid]) > size:
+                            continue
+                        if pre_text and not startswith(pre_text, pos):
+                            continue
+                        if sid == _EMPTY_SUFFIX:
+                            if after not in result and (
+                                allowed is None or after in allowed
+                            ):
+                                result[after] = (pre_weight, alt)
+                            continue
+                        key = (sid * 2 + 1) * stride + after
+                        spans = memo.get(key)
+                        if spans is None:
+                            if key in active:
+                                reentered = True
+                                spans = seeds.get(key, {})
+                            else:
+                                frame[5] = idx
+                                frame[7] = pre_weight
+                                frame[8] = alt
+                                active.add(key)
+                                stack.append([1, key, sid, after, {}, None, (), 0, 0, -1])
+                                yielded = True
+                                break
+                        if allowed is None:
+                            for end, (weight, _mid) in spans.items():
+                                if end not in result:
+                                    result[end] = (pre_weight + weight, alt)
+                        else:
+                            for end, (weight, _mid) in spans.items():
+                                if end in allowed and end not in result:
+                                    result[end] = (pre_weight + weight, alt)
+                    if not yielded:
+                        task: int = frame[1]  # type: ignore[assignment]
+                        memo[task] = result
+                        active.discard(task)
+                        stack.pop()
+                        passed = result
                 else:
-                    child = nonterminal_task(selector >> 1, pos)
-                stack.append((requested, child))
-                active.add(requested)
-                passed = None
+                    sid = frame[2]  # type: ignore[assignment]
+                    pos = frame[3]  # type: ignore[assignment]
+                    result = frame[4]  # type: ignore[assignment]
+                    heads: dict[int, tuple[int, int]] | None = frame[5]  # type: ignore[assignment]
+                    if heads is None:
+                        member = s_nt[sid]
+                        head_key = member * 2 * stride + pos
+                        found = memo.get(head_key)
+                        if found is None:
+                            if head_key in active:
+                                reentered = True
+                                found = seeds.get(head_key, {})
+                            else:
+                                frame[5] = {}
+                                frame[9] = -2
+                                active.add(head_key)
+                                stack.append([
+                                    0,
+                                    head_key,
+                                    usable_for(member),
+                                    {},
+                                    nt_alts[member],
+                                    0,
+                                    pos,
+                                    0,
+                                    -1,
+                                ])
+                                continue
+                        heads = found
+                        frame[5] = heads
+                        frame[6] = sorted(heads) if len(heads) > 1 else tuple(heads)
+                    elif frame[9] == -2:
+                        heads = passed
+                        frame[5] = heads
+                        frame[6] = sorted(heads) if len(heads) > 1 else tuple(heads)
+                        frame[9] = -1
+                    mids: list[int] | tuple[int, ...] = frame[6]  # type: ignore[assignment]
+                    idx = frame[7]  # type: ignore[assignment]
+                    sep_text = s_sep_t[sid]
+                    sep_weight = s_sep_w[sid]
+                    sep_size = len(sep_text)
+                    rest = s_rest[sid]
+                    rest_min = 0 if rest == _EMPTY_SUFFIX else s_min_l[rest]
+                    pending_mid: int = frame[9]  # type: ignore[assignment]
+                    if pending_mid >= 0:
+                        combined: int = frame[8]  # type: ignore[assignment]
+                        for end, (weight, _mid) in passed.items():
+                            if end not in result:
+                                result[end] = (combined + weight, pending_mid)
+                        frame[9] = -1
+                    mid_count = len(mids)
+                    yielded = False
+                    while idx < mid_count:
+                        mid = mids[idx]
+                        idx += 1
+                        head_weight = heads[mid][0]
+                        after = mid + sep_size
+                        if after + rest_min > size:
+                            continue
+                        if sep_text and not startswith(sep_text, mid):
+                            continue
+                        if rest == _EMPTY_SUFFIX:
+                            if after not in result:
+                                result[after] = (head_weight + sep_weight, mid)
+                            continue
+                        key = (rest * 2 + 1) * stride + after
+                        spans = memo.get(key)
+                        if spans is None:
+                            if key in active:
+                                reentered = True
+                                spans = seeds.get(key, {})
+                            else:
+                                frame[7] = idx
+                                frame[8] = head_weight + sep_weight
+                                frame[9] = mid
+                                active.add(key)
+                                stack.append([1, key, rest, after, {}, None, (), 0, 0, -1])
+                                yielded = True
+                                break
+                        combined = head_weight + sep_weight
+                        for end, (weight, _mid) in spans.items():
+                            if end not in result:
+                                result[end] = (combined + weight, mid)
+                    if not yielded:
+                        task = frame[1]  # type: ignore[assignment]
+                        memo[task] = result
+                        active.discard(task)
+                        stack.pop()
+                        passed = result
             if not reentered or memo == seeds:
                 return memo
             seeds = memo
@@ -1100,8 +1185,8 @@ class Grammar:
         """Rank a derivation among others of the same weight.
 
         Count earlier alternatives, then smaller head weights, then ranks
-        within the split, head first. The generator stack follows a single
-        derivation tree, so there's no need to memoize it.
+        within the split, head first. An explicit stack walks the derivation
+        tree top-down, accumulating each step's multiplier without memoizing.
         """
 
         stride = len(value) + 2
@@ -1111,62 +1196,51 @@ class Grammar:
         n_counts, s_counts = self._n_counts, self._s_counts
         n_min_w, s_max_w = self._n_min_w, self._s_max_w
 
-        def nonterminal_index(nid: int, pos: int, end: int):
-            weight, alt = parses[nid * 2 * stride + pos][end]
-            earlier = 0
-            for pre_text, pre_weight, sid in nt_alts[nid][:alt]:
-                remaining = weight - pre_weight
-                if remaining >= 0:
-                    earlier += s_counts[sid][remaining]
-            pre_text, pre_weight, sid = nt_alts[nid][alt]
-            if sid == _EMPTY_SUFFIX:
-                return earlier
-            within = yield (1, sid, pos + len(pre_text), end)
-            return earlier + within
-
-        def suffix_index(sid: int, pos: int, end: int):
-            weight, mid = parses[(sid * 2 + 1) * stride + pos][end]
-            member, rest = s_nt[sid], s_rest[sid]
-            head_weight = parses[member * 2 * stride + pos][mid][0]
-            available_budget = weight - s_sep_w[sid]
-            low = n_min_w[member]
-            rest_max = s_max_w[rest]
-            if rest_max is not _UNBOUNDED and available_budget - rest_max > low:
-                low = available_budget - rest_max
-            member_counts = n_counts[member]
-            rest_counts = s_counts[rest]
-            base = 0
-            for earlier_weight in range(low, head_weight):
-                head_count = member_counts[earlier_weight]
-                if head_count:
-                    base += (
-                        head_count
-                        * rest_counts[available_budget - earlier_weight]
-                    )
-            tail_count = rest_counts[available_budget - head_weight]
-            head_index = yield (0, member, pos, mid)
-            if rest == _EMPTY_SUFFIX:
-                return base + head_index * tail_count
-            tail_index = yield (1, rest, mid + len(s_sep_t[sid]), end)
-            return base + head_index * tail_count + tail_index
-
-        stack = [nonterminal_index(self._start_id, 0, len(value))]
-        passed: int | None = None
-        while True:
-            generator = stack[-1]
-            try:
-                kind, ident, pos, end = generator.send(passed)
-            except StopIteration as finished:
-                stack.pop()
-                passed = finished.value
-                if not stack:
-                    return passed
-                continue
-            if kind:
-                stack.append(suffix_index(ident, pos, end))
+        total = 0
+        stack: list[tuple[int, int, int, int, int]] = [
+            (1, 0, self._start_id, 0, len(value))
+        ]
+        while stack:
+            factor, kind, ident, pos, end = stack.pop()
+            if kind == 0:
+                weight, alt = parses[ident * 2 * stride + pos][end]
+                earlier = 0
+                alts = nt_alts[ident]
+                for pre_text, pre_weight, sid in alts[:alt]:
+                    remaining = weight - pre_weight
+                    if remaining >= 0:
+                        earlier += s_counts[sid][remaining]
+                total += factor * earlier
+                pre_text, pre_weight, sid = alts[alt]
+                if sid != _EMPTY_SUFFIX:
+                    stack.append((factor, 1, sid, pos + len(pre_text), end))
             else:
-                stack.append(nonterminal_index(ident, pos, end))
-            passed = None
+                weight, mid = parses[(ident * 2 + 1) * stride + pos][end]
+                member, rest = s_nt[ident], s_rest[ident]
+                head_weight = parses[member * 2 * stride + pos][mid][0]
+                available_budget = weight - s_sep_w[ident]
+                low = n_min_w[member]
+                rest_max = s_max_w[rest]
+                if rest_max is not _UNBOUNDED and available_budget - rest_max > low:
+                    low = available_budget - rest_max
+                member_counts = n_counts[member]
+                rest_counts = s_counts[rest]
+                base = 0
+                for earlier_weight in range(low, head_weight):
+                    head_count = member_counts[earlier_weight]
+                    if head_count:
+                        base += (
+                            head_count
+                            * rest_counts[available_budget - earlier_weight]
+                        )
+                total += factor * base
+                tail_count = rest_counts[available_budget - head_weight]
+                if rest != _EMPTY_SUFFIX:
+                    stack.append(
+                        (factor, 1, rest, mid + len(s_sep_t[ident]), end)
+                    )
+                stack.append((factor * tail_count, 0, member, pos, mid))
+        return total
 
     def iter_strings(self, limit: int, start: int = 0) -> Iterator[str]:
         """Iterate over ``limit`` strings, beginning at rank ``start``."""
